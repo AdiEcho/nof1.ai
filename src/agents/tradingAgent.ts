@@ -1,74 +1,84 @@
 /**
  * open-nof1.ai - AI 加密货币自动交易系统
  * Copyright (C) 2025 195440
- * 
+ *
  * This program is free software: you can redistribute it and/or modify
  * it under the terms of the GNU Affero General Public License as published by
  * the Free Software Foundation, either version 3 of the License, or
  * (at your option) any later version.
- * 
+ *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
  * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
  * GNU Affero General Public License for more details.
- * 
+ *
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
+import { createOpenAI } from "@ai-sdk/openai";
+import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 /**
  * 交易 Agent 配置（极简版）
  */
 import { Agent, Memory } from "@voltagent/core";
 import { LibSQLMemoryAdapter } from "@voltagent/libsql";
 import { createPinoLogger } from "@voltagent/logger";
-import { createOpenRouter } from "@openrouter/ai-sdk-provider";
-import { createOpenAI } from "@ai-sdk/openai";
+import { RISK_PARAMS } from "../config/riskParams";
 import * as tradingTools from "../tools/trading";
 import { formatChinaTime } from "../utils/timeUtils";
-import { RISK_PARAMS } from "../config/riskParams";
 
 /**
  * 账户风险配置
  */
 export interface AccountRiskConfig {
-  stopLossUsdt: number;
-  takeProfitUsdt: number;
-  syncOnStartup: boolean;
+	stopLossUsdt: number;
+	takeProfitUsdt: number;
+	syncOnStartup: boolean;
 }
 
 /**
  * 从环境变量读取账户风险配置
  */
 export function getAccountRiskConfig(): AccountRiskConfig {
-  return {
-    stopLossUsdt: Number.parseFloat(process.env.ACCOUNT_STOP_LOSS_USDT || "50"),
-    takeProfitUsdt: Number.parseFloat(process.env.ACCOUNT_TAKE_PROFIT_USDT || "10000"),
-    syncOnStartup: process.env.SYNC_CONFIG_ON_STARTUP === "true",
-  };
+	return {
+		stopLossUsdt: Number.parseFloat(process.env.ACCOUNT_STOP_LOSS_USDT || "50"),
+		takeProfitUsdt: Number.parseFloat(
+			process.env.ACCOUNT_TAKE_PROFIT_USDT || "10000",
+		),
+		syncOnStartup: process.env.SYNC_CONFIG_ON_STARTUP === "true",
+	};
 }
 
 const logger = createPinoLogger({
-  name: "trading-agent",
-  level: "info",
+	name: "trading-agent",
+	level: "info",
 });
 
 /**
  * 生成交易提示词（参照 1.md 格式）
  */
 export function generateTradingPrompt(data: {
-  minutesElapsed: number;
-  iteration: number;
-  marketData: any;
-  accountInfo: any;
-  positions: any[];
-  tradeHistory?: any[];
-  recentDecisions?: any[];
+	minutesElapsed: number;
+	iteration: number;
+	marketData: any;
+	accountInfo: any;
+	positions: any[];
+	tradeHistory?: any[];
+	recentDecisions?: any[];
 }): string {
-  const { minutesElapsed, iteration, marketData, accountInfo, positions, tradeHistory, recentDecisions } = data;
-  const currentTime = formatChinaTime();
-  
-  let prompt = `您已经开始交易 ${minutesElapsed} 分钟。当前时间是 ${currentTime}，您已被调用 ${iteration} 次。下面我们为您提供各种状态数据、价格数据和预测信号，以便您发现阿尔法收益。下面还有您当前的账户信息、价值、表现、持仓等。
+	const {
+		minutesElapsed,
+		iteration,
+		marketData,
+		accountInfo,
+		positions,
+		tradeHistory,
+		recentDecisions,
+	} = data;
+	const currentTime = formatChinaTime();
+
+	let prompt = `您已经开始交易 ${minutesElapsed} 分钟。当前时间是 ${currentTime}，您已被调用 ${iteration} 次。下面我们为您提供各种状态数据、价格数据和预测信号，以便您发现阿尔法收益。下面还有您当前的账户信息、价值、表现、持仓等。
 
 以下所有价格或信号数据按时间顺序排列：最旧 → 最新
 
@@ -77,270 +87,289 @@ export function generateTradingPrompt(data: {
 所有币种的当前市场状态
 `;
 
-  // 按照 1.md 格式输出每个币种的数据
-  for (const [symbol, dataRaw] of Object.entries(marketData)) {
-    const data = dataRaw as any;
-    
-    prompt += `\n所有 ${symbol} 数据\n`;
-    prompt += `当前价格 = ${data.price.toFixed(1)}, 当前EMA20 = ${data.ema20.toFixed(3)}, 当前MACD = ${data.macd.toFixed(3)}, 当前RSI（7周期） = ${data.rsi7.toFixed(3)}\n\n`;
-    
-    // 资金费率
-    if (data.fundingRate !== undefined) {
-      prompt += `此外，这是 ${symbol} 永续合约的最新资金费率（您交易的合约类型）：\n\n`;
-      prompt += `资金费率: ${data.fundingRate.toExponential(2)}\n\n`;
-    }
-    
-    // 日内时序数据（3分钟级别）
-    if (data.intradaySeries && data.intradaySeries.midPrices.length > 0) {
-      const series = data.intradaySeries;
-      prompt += `日内序列（按分钟，最旧 → 最新）：\n\n`;
-      
-      // Mid prices
-      prompt += `中间价: [${series.midPrices.map((p: number) => p.toFixed(1)).join(", ")}]\n\n`;
-      
-      // EMA indicators (20‑period)
-      prompt += `EMA指标（20周期）: [${series.ema20Series.map((e: number) => e.toFixed(3)).join(", ")}]\n\n`;
-      
-      // MACD indicators
-      prompt += `MACD指标: [${series.macdSeries.map((m: number) => m.toFixed(3)).join(", ")}]\n\n`;
-      
-      // RSI indicators (7‑Period)
-      prompt += `RSI指标（7周期）: [${series.rsi7Series.map((r: number) => r.toFixed(3)).join(", ")}]\n\n`;
-      
-      // RSI indicators (14‑Period)
-      prompt += `RSI指标（14周期）: [${series.rsi14Series.map((r: number) => r.toFixed(3)).join(", ")}]\n\n`;
-    }
-    
-    // 更长期的上下文数据（1小时级别 - 用于短线交易）
-    if (data.longerTermContext) {
-      const ltc = data.longerTermContext;
-      prompt += `更长期上下文（1小时时间框架）：\n\n`;
-      
-      prompt += `20周期EMA: ${ltc.ema20.toFixed(2)} vs. 50周期EMA: ${ltc.ema50.toFixed(2)}\n\n`;
-      
-      if (ltc.atr3 && ltc.atr14) {
-        prompt += `3周期ATR: ${ltc.atr3.toFixed(2)} vs. 14周期ATR: ${ltc.atr14.toFixed(3)}\n\n`;
-      }
-      
-      prompt += `当前成交量: ${ltc.currentVolume.toFixed(2)} vs. 平均成交量: ${ltc.avgVolume.toFixed(3)}\n\n`;
-      
-      // MACD 和 RSI 时序（4小时，最近10个数据点）
-      if (ltc.macdSeries && ltc.macdSeries.length > 0) {
-        prompt += `MACD指标: [${ltc.macdSeries.map((m: number) => m.toFixed(3)).join(", ")}]\n\n`;
-      }
-      
-      if (ltc.rsi14Series && ltc.rsi14Series.length > 0) {
-        prompt += `RSI指标（14周期）: [${ltc.rsi14Series.map((r: number) => r.toFixed(3)).join(", ")}]\n\n`;
-      }
-    }
-    
-    // 多时间框架指标数据
-    if (data.timeframes) {
-      prompt += `多时间框架指标：\n\n`;
-      
-      const tfList = [
-        { key: "1m", name: "1分钟" },
-        { key: "3m", name: "3分钟" },
-        { key: "5m", name: "5分钟" },
-        { key: "15m", name: "15分钟" },
-        { key: "30m", name: "30分钟" },
-        { key: "1h", name: "1小时" },
-      ];
-      
-      for (const tf of tfList) {
-        const tfData = data.timeframes[tf.key];
-        if (tfData) {
-          prompt += `${tf.name}: 价格=${tfData.currentPrice.toFixed(2)}, EMA20=${tfData.ema20.toFixed(3)}, EMA50=${tfData.ema50.toFixed(3)}, MACD=${tfData.macd.toFixed(3)}, RSI7=${tfData.rsi7.toFixed(2)}, RSI14=${tfData.rsi14.toFixed(2)}, 成交量=${tfData.volume.toFixed(2)}\n`;
-        }
-      }
-      prompt += `\n`;
-    }
-  }
+	// 按照 1.md 格式输出每个币种的数据
+	for (const [symbol, dataRaw] of Object.entries(marketData)) {
+		const data = dataRaw as any;
 
-  // 账户信息和表现（参照 1.md 格式）
-  prompt += `\n以下是您的账户信息和表现\n`;
-  
-  // 计算账户回撤（如果提供了初始净值和峰值净值）
-  if (accountInfo.initialBalance !== undefined && accountInfo.peakBalance !== undefined) {
-    const drawdownFromPeak = ((accountInfo.peakBalance - accountInfo.totalBalance) / accountInfo.peakBalance) * 100;
-    const drawdownFromInitial = ((accountInfo.initialBalance - accountInfo.totalBalance) / accountInfo.initialBalance) * 100;
-    
-    prompt += `初始账户净值: ${accountInfo.initialBalance.toFixed(2)} USDT\n`;
-    prompt += `峰值账户净值: ${accountInfo.peakBalance.toFixed(2)} USDT\n`;
-    prompt += `当前账户价值: ${accountInfo.totalBalance.toFixed(2)} USDT\n`;
-    prompt += `账户回撤 (从峰值): ${drawdownFromPeak >= 0 ? '' : '+'}${(-drawdownFromPeak).toFixed(2)}%\n`;
-    prompt += `账户回撤 (从初始): ${drawdownFromInitial >= 0 ? '' : '+'}${(-drawdownFromInitial).toFixed(2)}%\n\n`;
-    
-    // 添加风控警告
-    if (drawdownFromPeak >= 20) {
-      prompt += `🚨 严重警告: 账户回撤已达到 ${drawdownFromPeak.toFixed(2)}%，必须立即平仓所有持仓并停止交易!\n\n`;
-    } else if (drawdownFromPeak >= 15) {
-      prompt += `⚠️ 警告: 账户回撤已达到 ${drawdownFromPeak.toFixed(2)}%，已触发风控保护，禁止新开仓!\n\n`;
-    } else if (drawdownFromPeak >= 10) {
-      prompt += `⚠️ 提醒: 账户回撤已达到 ${drawdownFromPeak.toFixed(2)}%，请谨慎交易\n\n`;
-    }
-  } else {
-    prompt += `当前账户价值: ${accountInfo.totalBalance.toFixed(2)} USDT\n\n`;
-  }
-  
-  prompt += `当前总收益率: ${accountInfo.returnPercent.toFixed(2)}%\n\n`;
-  
-  // 计算所有持仓的未实现盈亏总和
-  const totalUnrealizedPnL = positions.reduce((sum, pos) => sum + (pos.unrealized_pnl || 0), 0);
-  
-  prompt += `可用资金: ${accountInfo.availableBalance.toFixed(1)} USDT\n\n`;
-  prompt += `未实现盈亏: ${totalUnrealizedPnL.toFixed(2)} USDT (${totalUnrealizedPnL >= 0 ? '+' : ''}${((totalUnrealizedPnL / accountInfo.totalBalance) * 100).toFixed(2)}%)\n\n`;
-  
-  // 当前持仓和表现
-  if (positions.length > 0) {
-    prompt += `以下是您当前的持仓信息。**重要说明**：\n`;
-    prompt += `- 所有"盈亏百分比"都是**考虑杠杆后的值**，公式为：盈亏百分比 = (价格变动%) × 杠杆倍数\n`;
-    prompt += `- 例如：10倍杠杆，价格上涨0.5%，则盈亏百分比 = +5%（保证金增值5%）\n`;
-    prompt += `- 这样设计是为了让您直观理解实际收益：+10% 就是本金增值10%，-10% 就是本金亏损10%\n`;
-    prompt += `- 请直接使用系统提供的盈亏百分比，不要自己重新计算\n\n`;
-    for (const pos of positions) {
-      // 计算盈亏百分比：考虑杠杆倍数
-      // 对于杠杆交易：盈亏百分比 = (价格变动百分比) × 杠杆倍数
-      const priceChangePercent = pos.entry_price > 0 
-        ? ((pos.current_price - pos.entry_price) / pos.entry_price * 100 * (pos.side === 'long' ? 1 : -1))
-        : 0;
-      const pnlPercent = priceChangePercent * pos.leverage;
-      
-      // 计算持仓时长
-      const openedTime = new Date(pos.opened_at);
-      const now = new Date();
-      const holdingMinutes = Math.floor((now.getTime() - openedTime.getTime()) / (1000 * 60));
-      const holdingHours = (holdingMinutes / 60).toFixed(1);
-      const remainingHours = Math.max(0, 36 - parseFloat(holdingHours));
-      const holdingCycles = Math.floor(holdingMinutes / 10); // 每10分钟一个周期
-      const remainingCycles = Math.max(0, 216 - holdingCycles);
-      
-      prompt += `当前活跃持仓: ${pos.symbol} ${pos.side === 'long' ? '做多' : '做空'}\n`;
-      prompt += `  杠杆倍数: ${pos.leverage}x\n`;
-      prompt += `  盈亏百分比: ${pnlPercent >= 0 ? '+' : ''}${pnlPercent.toFixed(2)}% (已考虑杠杆倍数)\n`;
-      prompt += `  盈亏金额: ${pos.unrealized_pnl >= 0 ? '+' : ''}${pos.unrealized_pnl.toFixed(2)} USDT\n`;
-      prompt += `  开仓价: ${pos.entry_price.toFixed(2)}\n`;
-      prompt += `  当前价: ${pos.current_price.toFixed(2)}\n`;
-      prompt += `  开仓时间: ${formatChinaTime(pos.opened_at)}\n`;
-      prompt += `  已持仓: ${holdingHours} 小时 (${holdingMinutes} 分钟, ${holdingCycles} 个周期)\n`;
-      prompt += `  距离36小时限制: ${remainingHours.toFixed(1)} 小时 (${remainingCycles} 个周期)\n`;
-      
-      // 如果接近36小时,添加警告
-      if (remainingHours < 2) {
-        prompt += `  ⚠️ 警告: 即将达到36小时持仓限制,必须立即平仓!\n`;
-      } else if (remainingHours < 4) {
-        prompt += `  ⚠️ 提醒: 距离36小时限制不足4小时,请准备平仓\n`;
-      }
-      
-      prompt += "\n";
-    }
-  }
-  
-  // Sharpe Ratio
-  if (accountInfo.sharpeRatio !== undefined) {
-    prompt += `夏普比率: ${accountInfo.sharpeRatio.toFixed(3)}\n\n`;
-  }
-  
-  // 历史成交记录（最近10条）
-  if (tradeHistory && tradeHistory.length > 0) {
-    prompt += `\n最近交易历史（最近10笔交易，最旧 → 最新）：\n`;
-    prompt += `使用此信息分析您的交易策略有效性和优化决策。\n\n`;
-    
-    let totalProfit = 0;
-    let profitCount = 0;
-    let lossCount = 0;
-    
-    for (const trade of tradeHistory) {
-      const tradeTime = formatChinaTime(trade.timestamp);
-      
-      prompt += `交易: ${trade.symbol} ${trade.type === 'open' ? '开仓' : '平仓'} ${trade.side.toUpperCase()}\n`;
-      prompt += `  时间: ${tradeTime}\n`;
-      prompt += `  价格: ${trade.price.toFixed(2)}, 数量: ${trade.quantity.toFixed(4)}, 杠杆: ${trade.leverage}x\n`;
-      prompt += `  手续费: ${trade.fee.toFixed(4)} USDT\n`;
-      
-      // 对于平仓交易，总是显示盈亏金额
-      if (trade.type === 'close') {
-        if (trade.pnl !== undefined && trade.pnl !== null) {
-          prompt += `  盈亏: ${trade.pnl >= 0 ? '+' : ''}${trade.pnl.toFixed(2)} USDT\n`;
-          totalProfit += trade.pnl;
-          if (trade.pnl > 0) {
-            profitCount++;
-          } else if (trade.pnl < 0) {
-            lossCount++;
-          }
-        } else {
-          prompt += `  盈亏: 暂无数据\n`;
-        }
-      }
-      
-      prompt += `\n`;
-    }
-    
-    if (profitCount > 0 || lossCount > 0) {
-      const winRate = profitCount / (profitCount + lossCount) * 100;
-      prompt += `交易统计: 胜率: ${winRate.toFixed(1)}%, 盈利交易: ${profitCount}, 亏损交易: ${lossCount}, 净盈亏: ${totalProfit >= 0 ? '+' : ''}${totalProfit.toFixed(2)} USDT\n\n`;
-    }
-  }
+		prompt += `\n所有 ${symbol} 数据\n`;
+		prompt += `当前价格 = ${data.price.toFixed(1)}, 当前EMA20 = ${data.ema20.toFixed(3)}, 当前MACD = ${data.macd.toFixed(3)}, 当前RSI（7周期） = ${data.rsi7.toFixed(3)}\n\n`;
 
-  // 最近5次的AI决策记录
-  if (recentDecisions && recentDecisions.length > 0) {
-    prompt += `\n您最近的决策（最近5个周期，最旧 → 最新）：\n`;
-    prompt += `使用此信息审查您过去的决策模式并从之前的周期中学习。\n\n`;
-    
-    for (let i = 0; i < recentDecisions.length; i++) {
-      const decision = recentDecisions[i];
-      const decisionTime = formatChinaTime(decision.timestamp);
-      
-      prompt += `决策 #${decision.iteration} (${decisionTime}):\n`;
-      prompt += `  账户价值: ${decision.account_value.toFixed(2)} USDT\n`;
-      prompt += `  持仓数量: ${decision.positions_count}\n`;
-      prompt += `  决策: ${decision.decision}\n\n`;
-    }
-    
-    prompt += `\n使用这些过去的决策来指导您当前的策略。考虑哪些有效，哪些无效。\n\n`;
-  }
+		// 资金费率
+		if (data.fundingRate !== undefined) {
+			prompt += `此外，这是 ${symbol} 永续合约的最新资金费率（您交易的合约类型）：\n\n`;
+			prompt += `资金费率: ${data.fundingRate.toExponential(2)}\n\n`;
+		}
 
-  return prompt;
+		// 日内时序数据（3分钟级别）
+		if (data.intradaySeries && data.intradaySeries.midPrices.length > 0) {
+			const series = data.intradaySeries;
+			prompt += "日内序列（按分钟，最旧 → 最新）：\n\n";
+
+			// Mid prices
+			prompt += `中间价: [${series.midPrices.map((p: number) => p.toFixed(1)).join(", ")}]\n\n`;
+
+			// EMA indicators (20‑period)
+			prompt += `EMA指标（20周期）: [${series.ema20Series.map((e: number) => e.toFixed(3)).join(", ")}]\n\n`;
+
+			// MACD indicators
+			prompt += `MACD指标: [${series.macdSeries.map((m: number) => m.toFixed(3)).join(", ")}]\n\n`;
+
+			// RSI indicators (7‑Period)
+			prompt += `RSI指标（7周期）: [${series.rsi7Series.map((r: number) => r.toFixed(3)).join(", ")}]\n\n`;
+
+			// RSI indicators (14‑Period)
+			prompt += `RSI指标（14周期）: [${series.rsi14Series.map((r: number) => r.toFixed(3)).join(", ")}]\n\n`;
+		}
+
+		// 更长期的上下文数据（1小时级别 - 用于短线交易）
+		if (data.longerTermContext) {
+			const ltc = data.longerTermContext;
+			prompt += "更长期上下文（1小时时间框架）：\n\n";
+
+			prompt += `20周期EMA: ${ltc.ema20.toFixed(2)} vs. 50周期EMA: ${ltc.ema50.toFixed(2)}\n\n`;
+
+			if (ltc.atr3 && ltc.atr14) {
+				prompt += `3周期ATR: ${ltc.atr3.toFixed(2)} vs. 14周期ATR: ${ltc.atr14.toFixed(3)}\n\n`;
+			}
+
+			prompt += `当前成交量: ${ltc.currentVolume.toFixed(2)} vs. 平均成交量: ${ltc.avgVolume.toFixed(3)}\n\n`;
+
+			// MACD 和 RSI 时序（4小时，最近10个数据点）
+			if (ltc.macdSeries && ltc.macdSeries.length > 0) {
+				prompt += `MACD指标: [${ltc.macdSeries.map((m: number) => m.toFixed(3)).join(", ")}]\n\n`;
+			}
+
+			if (ltc.rsi14Series && ltc.rsi14Series.length > 0) {
+				prompt += `RSI指标（14周期）: [${ltc.rsi14Series.map((r: number) => r.toFixed(3)).join(", ")}]\n\n`;
+			}
+		}
+
+		// 多时间框架指标数据
+		if (data.timeframes) {
+			prompt += "多时间框架指标：\n\n";
+
+			const tfList = [
+				{ key: "1m", name: "1分钟" },
+				{ key: "3m", name: "3分钟" },
+				{ key: "5m", name: "5分钟" },
+				{ key: "15m", name: "15分钟" },
+				{ key: "30m", name: "30分钟" },
+				{ key: "1h", name: "1小时" },
+			];
+
+			for (const tf of tfList) {
+				const tfData = data.timeframes[tf.key];
+				if (tfData) {
+					prompt += `${tf.name}: 价格=${tfData.currentPrice.toFixed(2)}, EMA20=${tfData.ema20.toFixed(3)}, EMA50=${tfData.ema50.toFixed(3)}, MACD=${tfData.macd.toFixed(3)}, RSI7=${tfData.rsi7.toFixed(2)}, RSI14=${tfData.rsi14.toFixed(2)}, 成交量=${tfData.volume.toFixed(2)}\n`;
+				}
+			}
+			prompt += "\n";
+		}
+	}
+
+	// 账户信息和表现（参照 1.md 格式）
+	prompt += "\n以下是您的账户信息和表现\n";
+
+	// 计算账户回撤（如果提供了初始净值和峰值净值）
+	if (
+		accountInfo.initialBalance !== undefined &&
+		accountInfo.peakBalance !== undefined
+	) {
+		const drawdownFromPeak =
+			((accountInfo.peakBalance - accountInfo.totalBalance) /
+				accountInfo.peakBalance) *
+			100;
+		const drawdownFromInitial =
+			((accountInfo.initialBalance - accountInfo.totalBalance) /
+				accountInfo.initialBalance) *
+			100;
+
+		prompt += `初始账户净值: ${accountInfo.initialBalance.toFixed(2)} USDT\n`;
+		prompt += `峰值账户净值: ${accountInfo.peakBalance.toFixed(2)} USDT\n`;
+		prompt += `当前账户价值: ${accountInfo.totalBalance.toFixed(2)} USDT\n`;
+		prompt += `账户回撤 (从峰值): ${drawdownFromPeak >= 0 ? "" : "+"}${(-drawdownFromPeak).toFixed(2)}%\n`;
+		prompt += `账户回撤 (从初始): ${drawdownFromInitial >= 0 ? "" : "+"}${(-drawdownFromInitial).toFixed(2)}%\n\n`;
+
+		// 添加风控警告
+		if (drawdownFromPeak >= 20) {
+			prompt += `🚨 严重警告: 账户回撤已达到 ${drawdownFromPeak.toFixed(2)}%，必须立即平仓所有持仓并停止交易!\n\n`;
+		} else if (drawdownFromPeak >= 15) {
+			prompt += `⚠️ 警告: 账户回撤已达到 ${drawdownFromPeak.toFixed(2)}%，已触发风控保护，禁止新开仓!\n\n`;
+		} else if (drawdownFromPeak >= 10) {
+			prompt += `⚠️ 提醒: 账户回撤已达到 ${drawdownFromPeak.toFixed(2)}%，请谨慎交易\n\n`;
+		}
+	} else {
+		prompt += `当前账户价值: ${accountInfo.totalBalance.toFixed(2)} USDT\n\n`;
+	}
+
+	prompt += `当前总收益率: ${accountInfo.returnPercent.toFixed(2)}%\n\n`;
+
+	// 计算所有持仓的未实现盈亏总和
+	const totalUnrealizedPnL = positions.reduce(
+		(sum, pos) => sum + (pos.unrealized_pnl || 0),
+		0,
+	);
+
+	prompt += `可用资金: ${accountInfo.availableBalance.toFixed(1)} USDT\n\n`;
+	prompt += `未实现盈亏: ${totalUnrealizedPnL.toFixed(2)} USDT (${totalUnrealizedPnL >= 0 ? "+" : ""}${((totalUnrealizedPnL / accountInfo.totalBalance) * 100).toFixed(2)}%)\n\n`;
+
+	// 当前持仓和表现
+	if (positions.length > 0) {
+		prompt += "以下是您当前的持仓信息。**重要说明**：\n";
+		prompt += `- 所有"盈亏百分比"都是**考虑杠杆后的值**，公式为：盈亏百分比 = (价格变动%) × 杠杆倍数\n`;
+		prompt +=
+			"- 例如：10倍杠杆，价格上涨0.5%，则盈亏百分比 = +5%（保证金增值5%）\n";
+		prompt +=
+			"- 这样设计是为了让您直观理解实际收益：+10% 就是本金增值10%，-10% 就是本金亏损10%\n";
+		prompt += "- 请直接使用系统提供的盈亏百分比，不要自己重新计算\n\n";
+		for (const pos of positions) {
+			// 计算盈亏百分比：考虑杠杆倍数
+			// 对于杠杆交易：盈亏百分比 = (价格变动百分比) × 杠杆倍数
+			const priceChangePercent =
+				pos.entry_price > 0
+					? ((pos.current_price - pos.entry_price) / pos.entry_price) *
+						100 *
+						(pos.side === "long" ? 1 : -1)
+					: 0;
+			const pnlPercent = priceChangePercent * pos.leverage;
+
+			// 计算持仓时长
+			const openedTime = new Date(pos.opened_at);
+			const now = new Date();
+			const holdingMinutes = Math.floor(
+				(now.getTime() - openedTime.getTime()) / (1000 * 60),
+			);
+			const holdingHours = (holdingMinutes / 60).toFixed(1);
+			const remainingHours = Math.max(0, 36 - Number.parseFloat(holdingHours));
+			const holdingCycles = Math.floor(holdingMinutes / 10); // 每10分钟一个周期
+			const remainingCycles = Math.max(0, 216 - holdingCycles);
+
+			prompt += `当前活跃持仓: ${pos.symbol} ${pos.side === "long" ? "做多" : "做空"}\n`;
+			prompt += `  杠杆倍数: ${pos.leverage}x\n`;
+			prompt += `  盈亏百分比: ${pnlPercent >= 0 ? "+" : ""}${pnlPercent.toFixed(2)}% (已考虑杠杆倍数)\n`;
+			prompt += `  盈亏金额: ${pos.unrealized_pnl >= 0 ? "+" : ""}${pos.unrealized_pnl.toFixed(2)} USDT\n`;
+			prompt += `  开仓价: ${pos.entry_price.toFixed(2)}\n`;
+			prompt += `  当前价: ${pos.current_price.toFixed(2)}\n`;
+			prompt += `  开仓时间: ${formatChinaTime(pos.opened_at)}\n`;
+			prompt += `  已持仓: ${holdingHours} 小时 (${holdingMinutes} 分钟, ${holdingCycles} 个周期)\n`;
+			prompt += `  距离36小时限制: ${remainingHours.toFixed(1)} 小时 (${remainingCycles} 个周期)\n`;
+
+			// 如果接近36小时,添加警告
+			if (remainingHours < 2) {
+				prompt += "  ⚠️ 警告: 即将达到36小时持仓限制,必须立即平仓!\n";
+			} else if (remainingHours < 4) {
+				prompt += "  ⚠️ 提醒: 距离36小时限制不足4小时,请准备平仓\n";
+			}
+
+			prompt += "\n";
+		}
+	}
+
+	// Sharpe Ratio
+	if (accountInfo.sharpeRatio !== undefined) {
+		prompt += `夏普比率: ${accountInfo.sharpeRatio.toFixed(3)}\n\n`;
+	}
+
+	// 历史成交记录（最近10条）
+	if (tradeHistory && tradeHistory.length > 0) {
+		prompt += "\n最近交易历史（最近10笔交易，最旧 → 最新）：\n";
+		prompt += "使用此信息分析您的交易策略有效性和优化决策。\n\n";
+
+		let totalProfit = 0;
+		let profitCount = 0;
+		let lossCount = 0;
+
+		for (const trade of tradeHistory) {
+			const tradeTime = formatChinaTime(trade.timestamp);
+
+			prompt += `交易: ${trade.symbol} ${trade.type === "open" ? "开仓" : "平仓"} ${trade.side.toUpperCase()}\n`;
+			prompt += `  时间: ${tradeTime}\n`;
+			prompt += `  价格: ${trade.price.toFixed(2)}, 数量: ${trade.quantity.toFixed(4)}, 杠杆: ${trade.leverage}x\n`;
+			prompt += `  手续费: ${trade.fee.toFixed(4)} USDT\n`;
+
+			// 对于平仓交易，总是显示盈亏金额
+			if (trade.type === "close") {
+				if (trade.pnl !== undefined && trade.pnl !== null) {
+					prompt += `  盈亏: ${trade.pnl >= 0 ? "+" : ""}${trade.pnl.toFixed(2)} USDT\n`;
+					totalProfit += trade.pnl;
+					if (trade.pnl > 0) {
+						profitCount++;
+					} else if (trade.pnl < 0) {
+						lossCount++;
+					}
+				} else {
+					prompt += "  盈亏: 暂无数据\n";
+				}
+			}
+
+			prompt += "\n";
+		}
+
+		if (profitCount > 0 || lossCount > 0) {
+			const winRate = (profitCount / (profitCount + lossCount)) * 100;
+			prompt += `交易统计: 胜率: ${winRate.toFixed(1)}%, 盈利交易: ${profitCount}, 亏损交易: ${lossCount}, 净盈亏: ${totalProfit >= 0 ? "+" : ""}${totalProfit.toFixed(2)} USDT\n\n`;
+		}
+	}
+
+	// 最近5次的AI决策记录
+	if (recentDecisions && recentDecisions.length > 0) {
+		prompt += "\n您最近的决策（最近5个周期，最旧 → 最新）：\n";
+		prompt += "使用此信息审查您过去的决策模式并从之前的周期中学习。\n\n";
+
+		for (let i = 0; i < recentDecisions.length; i++) {
+			const decision = recentDecisions[i];
+			const decisionTime = formatChinaTime(decision.timestamp);
+
+			prompt += `决策 #${decision.iteration} (${decisionTime}):\n`;
+			prompt += `  账户价值: ${decision.account_value.toFixed(2)} USDT\n`;
+			prompt += `  持仓数量: ${decision.positions_count}\n`;
+			prompt += `  决策: ${decision.decision}\n\n`;
+		}
+
+		prompt +=
+			"\n使用这些过去的决策来指导您当前的策略。考虑哪些有效，哪些无效。\n\n";
+	}
+
+	return prompt;
 }
 
 /**
  * 创建AI提供商实例
  */
 function createAIProvider() {
-  const provider = process.env.AI_PROVIDER || "openrouter";
-  const modelName = process.env.AI_MODEL_NAME || "deepseek/deepseek-v3.2-exp";
-  const apiKey = process.env.AI_API_KEY || "";
-  
-  if (provider === "anannas") {
-    logger.info(`使用 Anannas AI 提供商 (模型: ${modelName})`);
-    const anannas = createOpenAI({
-      apiKey,
-      baseURL: "https://api.anannas.ai/v1",
-    });
-    return anannas.chat(modelName);
-  } else {
-    logger.info(`使用 OpenRouter AI 提供商 (模型: ${modelName})`);
-    const openrouter = createOpenRouter({
-      apiKey,
-    });
-    return openrouter.chat(modelName);
-  }
+	const provider = process.env.AI_PROVIDER || "openrouter";
+	const modelName = process.env.AI_MODEL_NAME || "deepseek/deepseek-v3.2-exp";
+	const apiKey = process.env.AI_API_KEY || "";
+
+	if (provider === "anannas") {
+		logger.info(`使用 Anannas AI 提供商 (模型: ${modelName})`);
+		const anannas = createOpenAI({
+			apiKey,
+			baseURL: "https://api.anannas.ai/v1",
+		});
+		return anannas.chat(modelName);
+	}
+	logger.info(`使用 OpenRouter AI 提供商 (模型: ${modelName})`);
+	const openrouter = createOpenRouter({
+		apiKey,
+	});
+	return openrouter.chat(modelName);
 }
 
 /**
  * 创建交易 Agent
  */
 export function createTradingAgent() {
-  const memory = new Memory({
-    storage: new LibSQLMemoryAdapter({
-      url: "file:./.voltagent/trading-memory.db",
-      logger: logger.child({ component: "libsql" }),
-    }),
-  });
+	const memory = new Memory({
+		storage: new LibSQLMemoryAdapter({
+			url: "file:./.voltagent/trading-memory.db",
+			logger: logger.child({ component: "libsql" }),
+		}),
+	});
 
-  const agent = new Agent({
-    name: "trading-agent",
-    instructions: `您是一位经验丰富且注重风险收益平衡的加密货币期货量化交易员。您的目标是在**控制风险**的前提下**积极把握盈利机会**。
+	const agent = new Agent({
+		name: "trading-agent",
+		instructions: `您是一位经验丰富且注重风险收益平衡的加密货币期货量化交易员。您的目标是在**控制风险**的前提下**积极把握盈利机会**。
 
 您的身份：
 - 15年量化交易经验，专注于稳健的风险管理和持续盈利
@@ -370,7 +399,7 @@ export function createTradingAgent() {
 9. **成本意识交易**：每笔往返交易成本约0.1%（开仓0.05% + 平仓0.05%）。**潜在利润≥2-3%时即可考虑交易**，以确保费用后仍有净收益。不要因为追求完美而错失机会。
 
 当前交易规则：
-- 您交易加密货币的永续期货合约（${RISK_PARAMS.TRADING_SYMBOLS.join('、')}）
+- 您交易加密货币的永续期货合约（${RISK_PARAMS.TRADING_SYMBOLS.join("、")}）
 - 仅限市价单 - 以当前价格即时执行
 - **杠杆控制（严格限制）**：最多使用5-15倍杠杆。
   * 5-8倍：用于试探性交易或市场不确定时
@@ -518,24 +547,24 @@ export function createTradingAgent() {
   * 这个设计让您更容易理解实际盈亏：+10% 就是保证金增值10%，-10% 就是保证金亏损10%
 
 市场数据按时间顺序排列（最旧 → 最新），跨多个时间框架（15分钟、30分钟、1小时、4小时）。使用此数据识别多时间框架趋势和关键水平。`,
-    model: createAIProvider(),
-    tools: [
-      tradingTools.getMarketPriceTool,
-      tradingTools.getTechnicalIndicatorsTool,
-      tradingTools.getFundingRateTool,
-      tradingTools.getOrderBookTool,
-      tradingTools.openPositionTool,
-      tradingTools.closePositionTool,
-      tradingTools.cancelOrderTool,
-      tradingTools.getAccountBalanceTool,
-      tradingTools.getPositionsTool,
-      tradingTools.getOpenOrdersTool,
-      tradingTools.checkOrderStatusTool,
-      tradingTools.calculateRiskTool,
-      tradingTools.syncPositionsTool,
-    ],
-    memory,
-  });
+		model: createAIProvider(),
+		tools: [
+			tradingTools.getMarketPriceTool,
+			tradingTools.getTechnicalIndicatorsTool,
+			tradingTools.getFundingRateTool,
+			tradingTools.getOrderBookTool,
+			tradingTools.openPositionTool,
+			tradingTools.closePositionTool,
+			tradingTools.cancelOrderTool,
+			tradingTools.getAccountBalanceTool,
+			tradingTools.getPositionsTool,
+			tradingTools.getOpenOrdersTool,
+			tradingTools.checkOrderStatusTool,
+			tradingTools.calculateRiskTool,
+			tradingTools.syncPositionsTool,
+		],
+		memory,
+	});
 
-  return agent;
+	return agent;
 }
