@@ -23,6 +23,7 @@ import { Agent, Memory } from "@voltagent/core";
 import { LibSQLMemoryAdapter } from "@voltagent/libsql";
 import { createPinoLogger } from "@voltagent/logger";
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
+import { createOpenAI } from "@ai-sdk/openai";
 import * as tradingTools from "../tools/trading";
 import { formatChinaTime } from "../utils/timeUtils";
 import { RISK_PARAMS } from "../config/riskParams";
@@ -303,13 +304,33 @@ export function generateTradingPrompt(data: {
 }
 
 /**
+ * 创建AI提供商实例
+ */
+function createAIProvider() {
+  const provider = process.env.AI_PROVIDER || "openrouter";
+  const modelName = process.env.AI_MODEL_NAME || "deepseek/deepseek-v3.2-exp";
+  const apiKey = process.env.AI_API_KEY || "";
+  
+  if (provider === "anannas") {
+    logger.info(`使用 Anannas AI 提供商 (模型: ${modelName})`);
+    const anannas = createOpenAI({
+      apiKey,
+      baseURL: "https://api.anannas.ai/v1",
+    });
+    return anannas.chat(modelName);
+  } else {
+    logger.info(`使用 OpenRouter AI 提供商 (模型: ${modelName})`);
+    const openrouter = createOpenRouter({
+      apiKey,
+    });
+    return openrouter.chat(modelName);
+  }
+}
+
+/**
  * 创建交易 Agent
  */
 export function createTradingAgent() {
-  const openrouter = createOpenRouter({
-    apiKey: process.env.OPENROUTER_API_KEY || "",
-  });
-
   const memory = new Memory({
     storage: new LibSQLMemoryAdapter({
       url: "file:./.voltagent/trading-memory.db",
@@ -497,7 +518,7 @@ export function createTradingAgent() {
   * 这个设计让您更容易理解实际盈亏：+10% 就是保证金增值10%，-10% 就是保证金亏损10%
 
 市场数据按时间顺序排列（最旧 → 最新），跨多个时间框架（15分钟、30分钟、1小时、4小时）。使用此数据识别多时间框架趋势和关键水平。`,
-    model: openrouter.chat(process.env.AI_MODEL_NAME || "deepseek/deepseek-v3.2-exp"),
+    model: createAIProvider(),
     tools: [
       tradingTools.getMarketPriceTool,
       tradingTools.getTechnicalIndicatorsTool,
